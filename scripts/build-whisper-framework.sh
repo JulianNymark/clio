@@ -29,7 +29,10 @@ mkdir -p "$WORK_DIR"
 if [[ ! -d "$SOURCE_DIR" ]]; then
     git clone --no-checkout https://github.com/ggml-org/whisper.cpp.git "$SOURCE_DIR"
 fi
-if [[ -n "$(git -C "$SOURCE_DIR" status --porcelain)" ]]; then
+# The dirty check only applies once a worktree has actually been checked out.
+# A fresh `--no-checkout` clone has an empty worktree but a fully populated
+# index, which `git status` reports as thousands of staged deletions.
+if [[ -f "$SOURCE_DIR/CMakeLists.txt" && -n "$(git -C "$SOURCE_DIR" status --porcelain)" ]]; then
     echo "error: $SOURCE_DIR has local changes; refusing to overwrite them." >&2
     exit 1
 fi

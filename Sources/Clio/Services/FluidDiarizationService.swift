@@ -5,6 +5,12 @@
 // the pyannote.audio Python subprocess that previously ran in
 // `TranscriptionService.diarize()`.
 //
+// FluidAudio 0.18.x runs the offline pyannote/speaker-diarization-community-1
+// pipeline (WeSpeaker embeddings + VBx clustering + constrained assignment)
+// on CoreML, which is a material improvement over the earlier 3.1-era
+// pipeline: better turn boundaries, overlap-aware segmentation and more
+// reliable speaker counts.
+//
 // Why FluidAudio?
 //   - Open source, Apache 2.0
 //   - Models run on Apple Neural Engine (CoreML), no Python venv
@@ -24,6 +30,7 @@
 
 import Foundation
 import FluidAudio
+import OSLog
 
 @MainActor
 final class FluidDiarizationService: ObservableObject {
@@ -71,6 +78,9 @@ final class FluidDiarizationService: ObservableObject {
 
     /// Tracks the in-flight task so `cancel()` can interrupt it.
     private var task: Task<[DiarizationSegment], Error>?
+
+    private static let diarizationLogger = Logger(
+        subsystem: "no.nav.cliotranscribe", category: "diarization")
 
     private init() {}
 
@@ -175,7 +185,13 @@ final class FluidDiarizationService: ObservableObject {
 
         let result: DiarizationResult
         do {
-            result = try await manager.process(audioURL)
+            result = try await manager.process(audioURL) { processed, total in
+                guard total > 0 else { return }
+                let fraction = Double(processed) / Double(total)
+                Task { @MainActor [weak self] in
+                    self?.progress = 0.5 + 0.45 * fraction
+                }
+            }
         } catch {
             stage = .failed(humanError(error))
             throw error
@@ -191,25 +207,57 @@ final class FluidDiarizationService: ObservableObject {
             )
         }
 
+        // Normalise FluidAudio's cluster names ("Speaker 1", "SPEAKER_00", …)
+        // to SPEAKER_0, SPEAKER_1 in first-appearance order. The transcript UI
+        // renders SPEAKER_n as T(n+1), and stable canonical ids keep relabels
+        // comparable across runs.
+        var canonical: [String: String] = [:]
+        var nextSpeaker = 0
+        let normalized = mapped.map { segment -> DiarizationSegment in
+            let speakerId: String
+            if let existing = canonical[segment.speakerId] {
+                speakerId = existing
+            } else {
+                speakerId = "SPEAKER_\(nextSpeaker)"
+                canonical[segment.speakerId] = speakerId
+                nextSpeaker += 1
+            }
+            return DiarizationSegment(
+                speakerId: speakerId,
+                startSeconds: segment.startSeconds,
+                endSeconds: segment.endSeconds)
+        }
+
         // Diagnostic log — surfaces in the Xcode console + audit log
         // so we can tell whether the model found multiple speakers or
         // just collapsed everything into one cluster. Remove (or
         // demote to debug) once the diarization quality is verified.
-        let uniqueSpeakers = Set(mapped.map { $0.speakerId }).sorted()
+        let uniqueSpeakers = Set(normalized.map { $0.speakerId }).sorted()
+        var totals: [String: Double] = [:]
+        for segment in normalized {
+            totals[segment.speakerId, default: 0] += max(0, segment.endSeconds - segment.startSeconds)
+        }
+        let totalsText = totals
+            .sorted { $0.key < $1.key }
+            .map { "\($0.key): \(String(format: "%.1f", $0.value)) s" }
+            .joined(separator: ", ")
         let constraint = expectedSpeakers.map(String.init) ?? "nil (auto)"
         let url = audioURL.lastPathComponent
         print("""
             🎤 FluidAudio diarization
               file: \(url)
               expectedSpeakers: \(constraint)
-              returned segments: \(mapped.count)
+              returned segments: \(normalized.count)
               unique speakers: \(uniqueSpeakers.joined(separator: ", "))
-              first 3 segments: \(mapped.prefix(3).map { "[\($0.speakerId) \($0.startSeconds)→\($0.endSeconds)]" }.joined(separator: " "))
+              speech per speaker: \(totalsText)
+              first 3 segments: \(normalized.prefix(3).map { "[\($0.speakerId) \($0.startSeconds)→\($0.endSeconds)]" }.joined(separator: " "))
             """)
+        Self.diarizationLogger.info(
+            "diarization file=\(url, privacy: .public) expected=\(constraint, privacy: .public) segments=\(normalized.count, privacy: .public) clusters=\(uniqueSpeakers.count, privacy: .public) speech=\(totalsText, privacy: .public)")
 
         stage = .completed
         progress = 1.0
-        return mapped
+        return normalized
     }
 
     /// FluidAudio surfaces error descriptions through `LocalizedError`,

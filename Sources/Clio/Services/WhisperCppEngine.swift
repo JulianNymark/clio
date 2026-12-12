@@ -1,5 +1,6 @@
 import AVFoundation
 import Foundation
+import OSLog
 import whisper
 
 /// Wraps whisper.cpp (ggml-org/whisper.cpp) as an alternative to
@@ -40,19 +41,26 @@ actor WhisperCppEngine {
     static let shared = WhisperCppEngine()
 
     enum EngineError: LocalizedError {
-        case modelNotBundled
+        case modelNotInstalled(TranscriptionModel)
         case contextInitFailed
         case decodeFailed(Int32)
+        case noAudioSamples
+        case silentAudio(peak: Float)
         case cancelled
 
         var errorDescription: String? {
             switch self {
-            case .modelNotBundled:
-                return "Innebygd whisper.cpp-modell mangler i appbunten."
+            case .modelNotInstalled(let model):
+                return "Transkripsjonsmodellen \(model.displayName) er ikke tilgjengelig. Last den ned i Innstillinger → Transkripsjon."
             case .contextInitFailed:
                 return "Kunne ikke laste whisper.cpp-modell."
             case .decodeFailed(let code):
                 return "whisper.cpp-transkripsjon feilet (kode \(code))."
+            case .noAudioSamples:
+                return "Lydfilen kunne ikke leses (0 lydsampler). WAV-konverteringen feilet – importer opptaket på nytt."
+            case .silentAudio(let peak):
+                let dbfs = peak > 0 ? 20 * log10(Double(peak)) : -120.0
+                return "Lydsporet er nesten helt stille (toppnivå \(String(format: "%.0f", dbfs)) dBFS). Sjekk at riktig mikrofon eller kanal ble brukt i opptaket."
             case .cancelled:
                 return "Transkripsjon avbrutt."
             }
@@ -103,41 +111,40 @@ actor WhisperCppEngine {
         }
     }
 
-    /// Which NB-Whisper checkpoint to transcribe with. Mirrors
-    /// `NativeTranscriptionEngine.ModelVariant` exactly — this is a model
-    /// swap (two separately fine-tuned checkpoints), not a decode-time
-    /// flag. NB AI-Lab publishes official GGML weights for both directly
-    /// on HuggingFace, so — unlike WhisperKit's CoreML conversion — no
-    /// local conversion step is needed for either variant.
-    enum ModelVariant: String {
-        case clean
-        case verbatim
-
-        var modelFilename: String {
-            switch self {
-            case .clean:    return "ggml-nb-whisper-large-q5_0.bin"
-            case .verbatim: return "ggml-nb-whisper-large-verbatim-q5_0.bin"
-            }
-        }
-
-        var modelIdentifier: String {
-            switch self {
-            case .clean:    return "NbAiLab/nb-whisper-large"
-            case .verbatim: return "NbAiLab/nb-whisper-large-verbatim"
-            }
-        }
+    /// A checkpoint loaded from either the app bundle or `<dataRoot>/models/`.
+    /// Keys are filenames so several models can stay resident at once (the
+    /// bundled NB-Whisper plus any multilingual Whisper the user downloaded).
+    private struct ResolvedModel {
+        let url: URL
+        let identifier: String
+        let isVerbatim: Bool
     }
 
-    private var contexts: [ModelVariant: OpaquePointer] = [:]
+    private var contexts: [String: OpaquePointer] = [:]
+
+    /// Privacy-safe diagnostics for a decode: model filename, language,
+    /// audio length, segment counts, decode settings. Never segment text.
+    private static let decodeLogger = Logger(
+        subsystem: "no.nav.cliotranscribe", category: "transcription")
 
     private init() {}
 
+    // MARK: - Availability
+
     static var isBundled: Bool {
-        Bundle.main.url(forResource: ModelVariant.clean.modelFilename, withExtension: nil, subdirectory: "WhisperCppModels") != nil
+        WhisperModelStore.shared.isInstalled(.nbWhisperLarge)
     }
 
     static var isVerbatimBundled: Bool {
-        Bundle.main.url(forResource: ModelVariant.verbatim.modelFilename, withExtension: nil, subdirectory: "WhisperCppModels") != nil
+        guard let filename = TranscriptionModel.nbWhisperLarge.bundledVerbatimFilename else {
+            return false
+        }
+        return Bundle.main.url(
+            forResource: filename, withExtension: nil, subdirectory: "WhisperCppModels") != nil
+    }
+
+    static func isAvailable(_ model: TranscriptionModel) -> Bool {
+        WhisperModelStore.shared.isInstalled(model)
     }
 
     /// Releases every cached whisper.cpp context, freeing their Metal
@@ -165,30 +172,36 @@ actor WhisperCppEngine {
         contexts.removeAll()
     }
 
-    private func ensureContext(variant: ModelVariant) throws -> (OpaquePointer, ModelVariant) {
-        if let ctx = contexts[variant] { return (ctx, variant) }
-
-        // Same honest-disclosure fallback as `NativeTranscriptionEngine`:
-        // if verbatim was requested but isn't bundled, fall back to clean
-        // rather than throwing — the Settings UI already discloses this.
-        let effectiveVariant = (variant == .verbatim && !Self.isVerbatimBundled) ? .clean : variant
-        if let ctx = contexts[effectiveVariant] { return (ctx, effectiveVariant) }
-
-        guard let modelURL = Bundle.main.url(
-            forResource: effectiveVariant.modelFilename, withExtension: nil, subdirectory: "WhisperCppModels"
-        ) else {
-            throw EngineError.modelNotBundled
+    private func resolve(model: TranscriptionModel, verbatim: Bool) throws -> ResolvedModel {
+        let wantsVerbatim = verbatim && model.supportsVerbatimVariant
+        guard let url = WhisperModelStore.shared.localURL(for: model, verbatim: wantsVerbatim) else {
+            throw EngineError.modelNotInstalled(model)
         }
+        // Honest disclosure, same contract as before: a requested verbatim
+        // checkpoint that is not actually present resolves to the clean one.
+        let isVerbatim = wantsVerbatim && url.lastPathComponent == model.bundledVerbatimFilename
+        let identifier = isVerbatim
+            ? "\(model.sourceIdentifier)-verbatim"
+            : model.sourceIdentifier
+        return ResolvedModel(url: url, identifier: identifier, isVerbatim: isVerbatim)
+    }
+
+    private func ensureContext(
+        model: TranscriptionModel, verbatim: Bool
+    ) throws -> (OpaquePointer, ResolvedModel) {
+        let resolved = try resolve(model: model, verbatim: verbatim)
+        let key = resolved.url.lastPathComponent
+        if let ctx = contexts[key] { return (ctx, resolved) }
 
         var cparams = whisper_context_default_params()
         cparams.use_gpu = true
         cparams.flash_attn = true  // Metal-accelerated attention; matches the reference Swift example's non-simulator path.
 
-        guard let ctx = whisper_init_from_file_with_params(modelURL.path, cparams) else {
+        guard let ctx = whisper_init_from_file_with_params(resolved.url.path, cparams) else {
             throw EngineError.contextInitFailed
         }
-        contexts[effectiveVariant] = ctx
-        return (ctx, effectiveVariant)
+        contexts[key] = ctx
+        return (ctx, resolved)
     }
 
     /// Transcribes a 16kHz mono WAV file. Mirrors
@@ -216,17 +229,27 @@ actor WhisperCppEngine {
     ///   implements it.
     func transcribe(
         wavPath: String, language: String, speakerLabel: String, durationSeconds: Double,
-        verbatim: Bool = false, disableNoSpeechSkip: Bool = false, forcedTemperature: Float? = nil,
+        model: TranscriptionModel = .nbWhisperLarge, verbatim: Bool = false,
+        disableNoSpeechSkip: Bool = false, forcedTemperature: Float? = nil,
         temperatureFallbackCount: Int? = nil, beamSize: Int32? = 5,
         cancellationToken: CancellationToken? = nil
     ) async throws -> TranscriptionResult {
-        let (ctx, variantUsed) = try ensureContext(variant: verbatim ? .verbatim : .clean)
+        let (ctx, resolved) = try ensureContext(model: model, verbatim: verbatim)
 
         if cancellationToken?.isCancelled == true {
             throw EngineError.cancelled
         }
 
         let samples = try Self.loadMonoFloatSamples(wavPath: wavPath)
+        guard !samples.isEmpty else { throw EngineError.noAudioSamples }
+
+        var peak: Float = 0
+        var sumOfSquares: Double = 0
+        for sample in samples {
+            peak = max(peak, abs(sample))
+            sumOfSquares += Double(sample) * Double(sample)
+        }
+        let rms = Float((sumOfSquares / Double(samples.count)).squareRoot())
 
         let strategy: whisper_sampling_strategy = beamSize != nil ? WHISPER_SAMPLING_BEAM_SEARCH : WHISPER_SAMPLING_GREEDY
         var params = whisper_full_default_params(strategy)
@@ -240,6 +263,12 @@ actor WhisperCppEngine {
         params.n_threads        = maxThreads
         params.no_context       = true
         params.single_segment   = false
+        // Word-level timing for speaker attribution: without this the
+        // diarization pass can only assign whole ~10-30 s segments to one
+        // speaker, which mislabels every turn boundary. whisper.cpp computes
+        // per-token t0/t1 (`whisper_full_get_token_t0/t1`) when this is set;
+        // `Self.words(...)` below folds tokens back into words.
+        params.token_timestamps = true
         // Matches the same reasoning already applied to WhisperKit this
         // session: no per-window carryover of previous text, preventing
         // hallucination cascades across windows.
@@ -258,6 +287,17 @@ actor WhisperCppEngine {
             params.temperature_inc = 0.0
         } else if let temperatureFallbackCount {
             params.temperature_inc = temperatureFallbackCount > 0 ? 1.0 / Float(temperatureFallbackCount) : 0.0
+        } else if beamSize != nil {
+            // Beam search is only meaningful at temperature 0 — that is how the
+            // reference Whisper implementation behaves, and mixing whisper.cpp's
+            // temperature-fallback ladder into a beam decode switches to
+            // greedy-style sampling with a different decoder count mid-window.
+            // That hybrid is the shape of a real bug report where the highest
+            // accuracy setting finished with no output at all. Unless a caller
+            // explicitly forces a temperature (only the repair path does), pin
+            // beam search to a single deterministic decode.
+            params.temperature = 0.0
+            params.temperature_inc = 0.0
         }
 
         // Real, mid-decode cancellation — see `CancellationToken`'s own doc
@@ -275,21 +315,50 @@ actor WhisperCppEngine {
         }
 
         var languageCString: [CChar]? = language == "auto" ? nil : Array(language.utf8CString)
-        var result: Int32 = -1
-        if var languageCString {
-            result = languageCString.withUnsafeMutableBufferPointer { langBuf -> Int32 in
-                params.language = UnsafePointer(langBuf.baseAddress)
-                params.detect_language = false
-                return samples.withUnsafeBufferPointer { samplesBuf in
-                    whisper_full(ctx, params, samplesBuf.baseAddress, Int32(samplesBuf.count))
+
+        func runFull(_ params: inout whisper_full_params) -> Int32 {
+            if var lang = languageCString {
+                return lang.withUnsafeMutableBufferPointer { langBuf -> Int32 in
+                    params.language = UnsafePointer(langBuf.baseAddress)
+                    params.detect_language = false
+                    return samples.withUnsafeBufferPointer { samplesBuf in
+                        whisper_full(ctx, params, samplesBuf.baseAddress, Int32(samplesBuf.count))
+                    }
                 }
             }
-        } else {
-            params.detect_language = true
-            result = samples.withUnsafeBufferPointer { samplesBuf in
+            // Auto ("blandet språk"): `language = nil` + `detect_language =
+            // false` makes whisper.cpp detect the language and then continue
+            // decoding with it. Setting `detect_language = true` is a separate
+            // "identification only" mode — `whisper_full` returns 0 right after
+            // detection without emitting a single segment. That flag was the
+            // real cause of empty transcripts every time Språk was Auto.
+            params.language = nil
+            params.detect_language = false
+            return samples.withUnsafeBufferPointer { samplesBuf in
                 whisper_full(ctx, params, samplesBuf.baseAddress, Int32(samplesBuf.count))
             }
         }
+
+        var result = runFull(&params)
+        var didRetryWithoutGates = false
+
+        // A real user report: the highest accuracy level could finish with zero
+        // segments — i.e. an empty transcript with no explanation. Whatever the
+        // underlying cause (gates, an all-failed beam window, a quiet take),
+        // returning nothing silently is never acceptable. Retry once with every
+        // no-speech gate open and deterministic decoding; `TranscriptionService`
+        // still turns a genuinely empty result into an explicit, visible error
+        // rather than saving an empty file.
+        if result == 0, whisper_full_n_segments(ctx) == 0, samples.count > 16_000 {
+            didRetryWithoutGates = true
+            params.no_speech_thold = 0.0
+            params.entropy_thold = 10.0
+            params.logprob_thold = -100.0
+            params.temperature = 0.0
+            params.temperature_inc = 0.0
+            result = runFull(&params)
+        }
+
         guard result == 0 else {
             // -6 / -8 / -9 are whisper.cpp's own codes for the three call
             // sites that check `abort_callback` (confirmed directly in
@@ -308,6 +377,17 @@ actor WhisperCppEngine {
             throw EngineError.decodeFailed(result)
         }
 
+        // Report the language whisper actually used when the caller asked for
+        // Auto. `whisper_full` resolves it during decoding; the raw "auto"
+        // sentinel is not useful in metadata or the transcript editor.
+        let resolvedLanguage: String
+        if language == "auto" {
+            let langID = whisper_full_lang_id(ctx)
+            resolvedLanguage = langID >= 0 ? String(cString: whisper_lang_str(langID)) : "auto"
+        } else {
+            resolvedLanguage = language
+        }
+
         var segments: [TranscriptionSegment] = []
         let segmentCount = whisper_full_n_segments(ctx)
         for i in 0..<segmentCount {
@@ -317,18 +397,128 @@ actor WhisperCppEngine {
             segments.append(TranscriptionSegment(
                 id: Int(i), start: t0, end: t1,
                 text: Self.sanitize(text),
-                speaker: speakerLabel, confidence: 1.0, words: []))
+                speaker: speakerLabel, confidence: 1.0,
+                words: Self.words(ctx: ctx, segment: Int(i), segmentStart: t0, segmentEnd: t1)))
         }
 
+        if segments.isEmpty, peak < 0.005 {
+            throw EngineError.silentAudio(peak: peak)
+        }
+
+        let wordCount = segments.reduce(0) { $0 + $1.words.count }
+        let realSegmentCount = segments.filter {
+            let text = $0.text.trimmingCharacters(in: .whitespacesAndNewlines)
+            return !text.isEmpty && text != NativeTranscriptionEngine.unclearAudioPlaceholder
+        }.count
+        Self.decodeLogger.info("decode file=\(resolved.url.lastPathComponent, privacy: .public) lang=\(language, privacy: .public) resolvedLang=\(resolvedLanguage, privacy: .public) audioSec=\(durationSeconds, privacy: .public) samples=\(samples.count, privacy: .public) segments=\(segments.count, privacy: .public) realSegments=\(realSegmentCount, privacy: .public) words=\(wordCount, privacy: .public) peak=\(Double(peak), privacy: .public) rms=\(Double(rms), privacy: .public) beam=\(String(describing: beamSize), privacy: .public) temperature=\(Double(params.temperature), privacy: .public) retriedWithoutGates=\(didRetryWithoutGates, privacy: .public)")
+
         return TranscriptionResult(
-            version: "1.0", model: "\(variantUsed.modelIdentifier) (whisper.cpp/GGML q5_0)",
-            language: language, durationSeconds: durationSeconds, numSpeakers: 1,
+            version: "1.0", model: "\(resolved.identifier) (\(resolved.url.lastPathComponent))",
+            language: resolvedLanguage, durationSeconds: durationSeconds, numSpeakers: 1,
             segments: segments,
             metadata: TranscriptionResultMetadata(
                 inputFile: (wavPath as NSString).lastPathComponent,
                 processingTimeSeconds: 0,
-                modelVariant: "nb-whisper-large", computeType: "ggml-metal", device: "gpu",
+                modelVariant: resolved.isVerbatim ? "\(model.rawValue)-verbatim" : model.rawValue,
+                computeType: "ggml-metal", device: "gpu",
                 diarizationRun: false))
+    }
+
+    /// Folds whisper.cpp's token-level timestamps into words.
+    ///
+    /// Whisper's vocabulary is byte-level BPE: a new word starts with a token
+    /// whose text begins with a space; punctuation arrives as separate tokens
+    /// with no leading space and stays attached to the word before it. Special
+    /// tokens (ids >= `whisper_token_eot`, which includes every control and
+    /// timestamp token) carry no text and are skipped.
+    ///
+    /// Returns an empty array when no usable timing exists — callers then fall
+    /// back to segment-level speaker assignment.
+    private static func words(
+        ctx: OpaquePointer, segment i: Int, segmentStart: Double, segmentEnd: Double
+    ) -> [TranscriptionWord] {
+        let tokenCount = whisper_full_n_tokens(ctx, Int32(i))
+        guard tokenCount > 0 else { return [] }
+
+        let eot = whisper_token_eot(ctx)
+        var words: [TranscriptionWord] = []
+        var text = ""
+        var start: Double = 0
+        var end: Double = 0
+        var probabilitySum: Double = 0
+        var probabilityCount = 0
+
+        func flush() {
+            let word = text.trimmingCharacters(in: .whitespacesAndNewlines)
+            if !word.isEmpty {
+                words.append(TranscriptionWord(
+                    word: word,
+                    start: max(segmentStart, start),
+                    end: min(segmentEnd, max(start, end)),
+                    confidence: probabilityCount > 0
+                        ? probabilitySum / Double(probabilityCount)
+                        : 1.0))
+            }
+            text = ""
+            start = 0
+            end = 0
+            probabilitySum = 0
+            probabilityCount = 0
+        }
+
+        for j in 0..<tokenCount {
+            let tokenId = whisper_full_get_token_id(ctx, Int32(i), Int32(j))
+            guard tokenId < eot else { continue }
+            guard let tokenTextPtr = whisper_full_get_token_text(ctx, Int32(i), Int32(j)) else {
+                continue
+            }
+            let raw = String(cString: tokenTextPtr)
+            guard !raw.isEmpty else { continue }
+
+            let t0 = Double(whisper_full_get_token_t0(ctx, Int32(i), Int32(j))) / 100.0
+            let t1 = Double(whisper_full_get_token_t1(ctx, Int32(i), Int32(j))) / 100.0
+            let probability = Double(whisper_full_get_token_p(ctx, Int32(i), Int32(j)))
+
+            if raw.first?.isWhitespace == true, !text.isEmpty {
+                flush()
+            }
+            let piece = raw.trimmingCharacters(in: .whitespacesAndNewlines)
+            guard !piece.isEmpty else { continue }
+
+            if text.isEmpty {
+                start = t0 >= 0 ? t0 : segmentStart
+            }
+            text += piece
+            end = max(end, t1 >= 0 ? t1 : start)
+            probabilitySum += probability
+            probabilityCount += 1
+        }
+        flush()
+
+        // Some decoded tokens come back with t0 == t1 (punctuation, or a
+        // degenerate interpolation step), which yields zero-length words.
+        // Those break speaker overlap and produce zero-duration lines that
+        // flip to the other speaker for one instant. Give each such word the
+        // span up to the next word, with a small floor.
+        var repaired: [TranscriptionWord] = []
+        repaired.reserveCapacity(words.count)
+        for (index, word) in words.enumerated() {
+            var start = word.start
+            if let previous = repaired.last, start < previous.end {
+                start = previous.end
+            }
+            var end = word.end
+            if end <= start {
+                let nextStart = index + 1 < words.count ? words[index + 1].start : segmentEnd
+                end = min(segmentEnd, max(start + 0.02, nextStart))
+            }
+            if end <= start {
+                end = start + 0.02
+            }
+            repaired.append(TranscriptionWord(
+                word: word.word, start: start, end: end, confidence: word.confidence))
+        }
+        return repaired
     }
 
     /// Same sanitize contract as `NativeTranscriptionEngine.sanitize` (see

@@ -26,7 +26,7 @@ All Swift lives under `Sources/Clio/`:
 | `TranscriptionService.swift` | Subprocess bridge to `no-transcribe` Python CLI |
 | `AnonymizationService.swift` | Subprocess bridge to `no-anonymizer` Python CLI |
 | `AuditLogger.swift` | Append-only JSONL audit log; monthly rotation |
-| `FluidDiarizationService.swift` | CoreML on-device speaker diarization (FluidAudio SDK; replaced pyannote subprocess) |
+| `FluidDiarizationService.swift` | CoreML on-device speaker diarization (FluidAudio; replaced the pyannote subprocess). Runs automatically after mono/merged transcription and aligns at word level via `SpeakerAlignment` (RØDE channel splits take precedence) |
 | `OllamaManager.swift` | Manages Ollama subprocess lifecycle + health check at `localhost:11434` |
 | `Design/` | **Protected design surface** — see §3 and §7 |
 | `Startup/` | Splash, `DependencyManager`, `SystemRequirementChecker`, `StartupCoordinator` |

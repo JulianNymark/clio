@@ -161,6 +161,29 @@ building Clio in Xcode. The script handles cmake configure/build,
 manual dylib link, `xcodebuild -create-xcframework`, including how the
 dSYM is generated so App Store Connect symbol upload doesn't warn.
 
+### 1d. Model catalogue and in-app selection
+
+Transcriptsmodellen velges i **Innstillinger → Transkripsjon → Modell**
+(`TranscriptionSettingsView`). `TranscriptionModel` is a real catalogue now:
+
+| Model | Weights | Where | Licence |
+|---|---|---|---|
+| NB-Whisper Large (standard + `Ordrett`) | `ggml-nb-whisper-large[-verbatim]-q5_0.bin` | bundled i `Resources/WhisperCppModels/` | Apache-2.0 |
+| Whisper Large v3 | `ggml-large-v3-q5_0.bin` (1,1 GB) | lastes ned ved behov | MIT |
+| Whisper Large v3 Turbo | `ggml-large-v3-turbo-q5_0.bin` (0,6 GB) | lastes ned ved behov | MIT |
+| Whisper Large v3 (full presisjon) | `ggml-large-v3.bin` (3,1 GB) | lastes ned ved behov | MIT |
+
+Nedlastede filer legges i `~/Library/Application Support/Clio/models/`
+(`StorageLayout.modelsRoot`) — samme MDM-synkroniseringsunntak som resten av
+`dataRoot`. URL-er og filoppslag ligger bare i `WhisperModelStore.swift`;
+`WhisperCppEngine` cacher én Metal-kontekst per filnavn, så den innebygde og
+nedlastede modellene kan leve side om side.
+
+Flerspråklig Whisper anbefales når et opptak veksler mellom norsk og engelsk;
+NB-Whisper er fortsatt mest nøyaktig for reint norsk. `Ordrett` støttes bare av
+et eget NB-Whisper-checkpoint, så UI-et deaktiverer det for de flerspråklige
+modellene i stedet for å ignorere det i stillhet.
+
 ## 2. NbAiLab/nb-bert-base-ner (anonymization — BERT NER)
 
 Converts the official `NbAiLab/nb-bert-base-ner` weights to a CoreML

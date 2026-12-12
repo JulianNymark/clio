@@ -21,15 +21,18 @@ import Foundation
 ///     search width. `nil` = greedy (fastest, single best-token path at
 ///     each step). NB-Whisper's own model card recommends `5` for best
 ///     accuracy — used here as the `balanced` (today's default) level.
-///   - `proactiveConsensusRepair`: at the two highest levels, this
-///     session's own consensus-repair mechanism
-///     (`TranscriptionService.retryDecodeEscalating`) — previously only
-///     triggered for segments `isSuspectSegment` already flagged as
-///     bad — instead runs on *every* segment the main pass produces,
-///     trading significant additional decode time for a second, scored
-///     opinion on content that already looked fine. Kept as a real,
-///     additional safety net even though whisper.cpp's own beam search +
-///     threshold gates are far more capable than WhisperKit's ever were.
+///
+/// The two highest levels used to additionally re-decode *every* segment of
+/// the result (`proactiveConsensusRepair`), even ones that already looked
+/// fine. That was a real trap: six extra decodes per segment (two sub-clip
+/// framings × three temperatures) on a full-length interview is hours of
+/// work with no progress reporting, and the retry decodes at temperature
+/// 0.4/0.8 were also the only place in the pipeline where beam search ran
+/// with a non-zero temperature. Combined with a beam width of 8 it is the
+/// most plausible cause of the reported "highest accuracy produces no
+/// output" behaviour. The levels now differ in beam width only; suspect
+/// segments are still repaired at every level, but good segments are never
+/// re-litigated.
 ///
 /// Uses a new `@AppStorage` key (`transcription.accuracyLevel`) rather
 /// than reusing the old `transcription.numBeams` key — the old key's
@@ -69,9 +72,9 @@ enum TranscriptionAccuracyLevel: Int, CaseIterable, Identifiable, Codable {
         case .balanced:
             return "Beam search med bredde 5 – NB-Whisper sin egen anbefaling for best nøyaktighet. Anbefalt for de fleste intervjuer."
         case .accurate:
-            return "Beam search med bredde 5, og alle avsnitt sjekkes på nytt med flere forsøk. Tregere, men fanger opp mer tvetydig tale."
+            return "Beam search med bredde 6. Noe tregere enn Middels; bruk når du vil ha et ekstra søk etter beste formulering."
         case .mostAccurate:
-            return "Beam search med bredde 8, og alle avsnitt sjekkes grundig på nytt. Svært tregt, brukes når nøyaktighet er viktigere enn ventetid."
+            return "Beam search med bredde 8. Tregest, men vurderer flest mulige tokenbaner per avsnitt."
         }
     }
 
@@ -83,18 +86,8 @@ enum TranscriptionAccuracyLevel: Int, CaseIterable, Identifiable, Codable {
         case .fastest:      return nil
         case .fast:         return 2
         case .balanced:     return 5  // NB-Whisper's own recommendation
-        case .accurate:     return 5
+        case .accurate:     return 6
         case .mostAccurate: return 8
-        }
-    }
-
-    /// Whether every segment the main pass produces should additionally
-    /// go through `TranscriptionService`'s consensus-repair mechanism,
-    /// not just ones `isSuspectSegment` already flagged as bad.
-    var proactiveConsensusRepair: Bool {
-        switch self {
-        case .fastest, .fast, .balanced: return false
-        case .accurate, .mostAccurate:   return true
         }
     }
 }

@@ -1,5 +1,6 @@
 import AVFoundation
 import Foundation
+import OSLog
 
 // MARK: - Error types
 
@@ -10,6 +11,8 @@ enum TranscriptionError: LocalizedError {
     case invalidOutput
     case cancelled
     case alreadyRunning
+    case modelNotDownloaded(TranscriptionModel)
+    case emptyTranscript
 
     var errorDescription: String? {
         switch self {
@@ -29,6 +32,10 @@ enum TranscriptionError: LocalizedError {
             return "Transkripsjon avbrutt"
         case .alreadyRunning:
             return "En transkripsjon kjører allerede. Vent til den er ferdig før du starter en ny."
+        case .modelNotDownloaded(let model):
+            return "\(model.displayName) er ikke lastet ned. Last den ned i Innstillinger → Transkripsjon."
+        case .emptyTranscript:
+            return "Transkripsjonen ble tom – ingen tale ble gjenkjent. Sjekk at opptaket inneholder tale, at riktig språk er valgt, og prøv en annen modell hvis problemet vedvarer."
         }
     }
 }
@@ -127,6 +134,8 @@ final class TranscriptionService: ObservableObject, @unchecked Sendable {
     /// pipeline has no install step, so this is normally empty.
     @Published var setupStageDescription: String = ""
     @Published var modelDownloadState: ModelDownloadState = .idle
+    /// Progress in 0...1 for the model download currently in flight.
+    @Published var modelDownloadProgress: Double = 0
     @Published private(set) var installationState: InstallationState = .unknown
     /// True while any transcription is in progress. Guards against concurrent calls.
     @Published var isBusy: Bool = false
@@ -141,6 +150,61 @@ final class TranscriptionService: ObservableObject, @unchecked Sendable {
     /// `WhisperCppEngine`'s serial executor, which is busy for the entire
     /// duration of a real decode.
     private var currentCancellationToken: WhisperCppEngine.CancellationToken?
+
+    private static let diarizationLogger = Logger(
+        subsystem: "no.nav.cliotranscribe", category: "diarization")
+
+    /// `true` unless the researcher turned automatic speaker splitting off.
+    /// Plain mono interviews are otherwise left with every segment labelled
+    /// `SPEAKER_0` and there is no obvious place to fix that afterwards.
+    private var autoDiarizationEnabled: Bool {
+        UserDefaults.standard.object(forKey: "transcription.autoDiarization") as? Bool ?? true
+    }
+
+    /// Which diarization engine the researcher selected.
+    private var diarizationEnginePreference: String {
+        UserDefaults.standard.string(forKey: "transcription.diarizationEngine") ?? "vibevoice"
+    }
+
+    /// Runs the configured diarization engine. VibeVoice is model-based joint
+    /// speaker attribution; FluidAudio is the fast CoreML clustering baseline.
+    /// A VibeVoice failure (download, memory, model error) falls back to
+    /// FluidAudio so a transcription never loses its speaker step entirely.
+    private func runDiarizationEngine(
+        for audioFile: URL,
+        expectedSpeakers: Int?
+    ) async throws -> (segments: [FluidDiarizationService.DiarizationSegment], source: String) {
+        if diarizationEnginePreference == "vibevoice" {
+            // Speech-to-text is already finished; drop the whisper model
+            // before VibeVoice loads its own 5.3 GB, so the two never sit
+            // resident together on a 16 GB machine.
+            await WhisperCppEngine.shared.shutdown()
+            do {
+                let segments = try await VibeVoiceDiarizationService.shared.diarize(
+                    audioURL: audioFile,
+                    onProgress: { [weak self] fraction in
+                        guard let self else { return }
+                        DispatchQueue.main.async { self.diarizationProgress = fraction }
+                    })
+                return (segments, "vibevoice")
+            } catch is CancellationError {
+                throw CancellationError()
+            } catch {
+                Self.diarizationLogger.error(
+                    "VibeVoice diarization failed, falling back to FluidAudio: \(error.localizedDescription, privacy: .public)")
+            }
+        }
+        let segments = try await FluidDiarizationService.shared.diarize(
+            audioURL: audioFile, expectedSpeakers: expectedSpeakers)
+        return (segments, "diarization")
+    }
+
+    /// Exact speaker count from settings, or `nil` for auto-detection.
+    /// `0`/`1` both mean "let the model decide".
+    private var configuredSpeakerCount: Int? {
+        let value = UserDefaults.standard.integer(forKey: "transcription.defaultSpeakers")
+        return value >= 2 ? value : nil
+    }
 
     private init() {}
 
@@ -183,6 +247,9 @@ final class TranscriptionService: ObservableObject, @unchecked Sendable {
         guard !isBusy else {
             throw TranscriptionError.alreadyRunning
         }
+        guard WhisperModelStore.shared.isInstalled(model) else {
+            throw TranscriptionError.modelNotDownloaded(model)
+        }
         DispatchQueue.main.async { self.isBusy = true }
         let token = WhisperCppEngine.CancellationToken()
         currentCancellationToken = token
@@ -194,13 +261,15 @@ final class TranscriptionService: ObservableObject, @unchecked Sendable {
         // Check for RØDE stereo sidecar — if present and diarization_required is false,
         // use the channel-split pipeline instead of probabilistic diarization.
         if let meta = ClioMeta.load(for: audioFile), !meta.diarizationRequired {
-            return try await runStereoTranscription(
-                audioFile: audioFile,
-                meta: meta,
-                model: model,
-                verbatim: verbatim,
-                language: language,
-                accuracyLevel: accuracyLevel)
+            return try Self.ensureNonEmpty(
+                try await runStereoTranscription(
+                    audioFile: audioFile,
+                    meta: meta,
+                    model: model,
+                    verbatim: verbatim,
+                    language: language,
+                    accuracyLevel: accuracyLevel),
+                model: model)
         }
 
         // Robustness fallback: no ClioMeta sidecar present, but the recording was
@@ -211,26 +280,57 @@ final class TranscriptionService: ObservableObject, @unchecked Sendable {
            let recMeta = try? RecordingStore.shared.load(id: recId),
            recMeta.mobileImport?.isDualChannel == true {
             let synthesized = ClioMeta.rodeDualChannelDefault()
-            return try await runStereoTranscription(
-                audioFile: audioFile,
-                meta: synthesized,
-                model: model,
-                verbatim: verbatim,
-                language: language,
-                accuracyLevel: accuracyLevel)
+            return try Self.ensureNonEmpty(
+                try await runStereoTranscription(
+                    audioFile: audioFile,
+                    meta: synthesized,
+                    model: model,
+                    verbatim: verbatim,
+                    language: language,
+                    accuracyLevel: accuracyLevel),
+                model: model)
         }
 
         // Non-RØDE / mono recordings: force single speaker to skip
         // probabilistic diarization which is too error-prone on software
         // audio spectrum alone.
-        return try await runNative(
-            audioFile: audioFile,
-            speakers: 1,
-            model: model,
-            verbatim: verbatim,
-            language: language,
-            accuracyLevel: accuracyLevel
-        )
+        return try Self.ensureNonEmpty(
+            try await runNative(
+                audioFile: audioFile,
+                speakers: 1,
+                model: model,
+                verbatim: verbatim,
+                language: language,
+                accuracyLevel: accuracyLevel
+            ),
+            model: model)
+    }
+
+    /// Never let an empty decode be persisted as an empty transcript.
+    ///
+    /// A real user report: with the highest accuracy level selected, a
+    /// transcription could finish with zero segments, and the app happily
+    /// wrote an empty `.txt` with no indication that anything went wrong.
+    /// Anything shorter than three seconds is allowed to be empty (a
+    /// deliberate short take), everything longer must contain at least one
+    /// segment with real text.
+    private static func ensureNonEmpty(
+        _ result: TranscriptionResult, model: TranscriptionModel
+    ) throws -> TranscriptionResult {
+        guard result.durationSeconds >= 3 else { return result }
+        let hasContent = result.segments.contains { segment in
+            let text = segment.text.trimmingCharacters(in: .whitespacesAndNewlines)
+            return !text.isEmpty && text != NativeTranscriptionEngine.unclearAudioPlaceholder
+        }
+        guard hasContent else {
+            AuditLogger.shared.log(.transcriptFailed, payload: [
+                "error": .string("empty-transcript"),
+                "engine": .string(model.rawValue),
+                "segmentCount": .int(result.segments.count),
+            ])
+            throw TranscriptionError.emptyTranscript
+        }
+        return result
     }
 
     /// Verifies the bundled whisper.cpp GGML model is present. With the native
@@ -246,7 +346,6 @@ final class TranscriptionService: ObservableObject, @unchecked Sendable {
             self.setupError = available ? nil : "Innebygd NB-Whisper-modell mangler i appbunten."
         }
     }
-
     /// Kept for source-level back-compat with existing call sites — the
     /// native pipeline has nothing to install (the model is bundled), so
     /// this just re-checks bundle presence.
@@ -257,33 +356,65 @@ final class TranscriptionService: ObservableObject, @unchecked Sendable {
         }
     }
 
-    /// No-op — the bundled model is fixed at build time; there is no
-    /// separate "update" step for the native pipeline.
+    /// No-op — the native pipeline has nothing to update; the bundled model is
+    /// fixed at build time and downloaded models are replaced explicitly.
     func update() async throws {}
 
-    /// No-op — the model is bundled in the app, never downloaded.
-    /// Kept for source-level back-compat with existing call sites.
+    /// Downloads a model that is not bundled with the app, reporting progress
+    /// through `modelDownloadState` / `modelDownloadProgress`. Bundled and
+    /// already-downloaded models resolve immediately.
     func downloadModel(_ model: TranscriptionModel, announce: Bool = true) async throws {
-        guard WhisperCppEngine.isBundled else {
-            throw TranscriptionError.notInstalled
+        if WhisperModelStore.shared.isInstalled(model) {
+            if announce {
+                setModelDownloadState(.ready(model: model))
+                clearModelDownloadStateLater()
+            }
+            return
         }
+        guard model.isDownloadable else {
+            throw TranscriptionError.modelNotDownloaded(model)
+        }
+
         if announce {
-            setModelDownloadState(.ready(model: model))
-            clearModelDownloadStateLater()
+            setModelDownloadState(.downloading(model: model, message: "0 %"))
+            setModelDownloadProgress(0)
+        }
+        do {
+            _ = try await WhisperModelStore.shared.download(model) { fraction in
+                let percent = Int((fraction * 100).rounded())
+                DispatchQueue.main.async {
+                    self.modelDownloadState = .downloading(model: model, message: "\(percent) %")
+                    self.modelDownloadProgress = fraction
+                }
+            }
+            if announce {
+                setModelDownloadProgress(1)
+                setModelDownloadState(.ready(model: model))
+                clearModelDownloadStateLater()
+            }
+        } catch {
+            if announce {
+                setModelDownloadState(.failed(message: error.localizedDescription))
+            }
+            throw error
         }
     }
 
-    /// Ensures the requested model is present before transcription starts.
-    /// Always resolves immediately — the model is bundled, never downloaded.
+    /// Ensures the requested model is present before transcription starts,
+    /// downloading it on demand when it is missing.
     func ensureModelAvailable(_ model: TranscriptionModel, announce: Bool = false) async throws {
         try await downloadModel(model, announce: announce)
     }
 
-    /// Kept for source-level back-compat — nothing to prefetch, the model
-    /// is already bundled in the app.
+    /// Re-checks the persisted default model at startup; if it is bundled or
+    /// already downloaded, surface it as ready. A missing multilingual model is
+    /// left alone rather than silently pulled down without the user asking.
     func prefetchDefaultModelIfNeeded() async {
-        if WhisperCppEngine.isBundled {
-            setModelDownloadState(.ready(model: .large))
+        let raw = UserDefaults.standard.string(forKey: "transcription.defaultModel")
+            ?? TranscriptionModel.nbWhisperLarge.rawValue
+        let model = TranscriptionModel(rawValue: raw) ?? .fallback
+        if WhisperModelStore.shared.isInstalled(model) {
+            setModelDownloadState(.ready(model: model))
             clearModelDownloadStateLater()
         }
     }
@@ -306,6 +437,7 @@ final class TranscriptionService: ObservableObject, @unchecked Sendable {
     /// UI reset racing an orphaned background task.
     func cancel() {
         currentCancellationToken?.cancel()
+        Task { @MainActor in VibeVoiceDiarizationService.shared.cancel() }
         DispatchQueue.main.async {
             self.progress = 0
             self.stage = .idle
@@ -446,7 +578,7 @@ final class TranscriptionService: ObservableObject, @unchecked Sendable {
     /// the same consensus logic instead of duplicating it.
     private func retryDecodeEscalating(
         wavURL: URL, start: Double, end: Double, speakerLabel: String,
-        language: String, verbatim: Bool
+        language: String, model: TranscriptionModel, verbatim: Bool
     ) async -> RepairCandidate? {
         let nominalDuration = end - start
         var best: (candidate: RepairCandidate, score: Double)?
@@ -467,8 +599,13 @@ final class TranscriptionService: ObservableObject, @unchecked Sendable {
 
                 guard let retry = try? await WhisperCppEngine.shared.transcribe(
                     wavPath: subclipURL.path, language: language, speakerLabel: speakerLabel,
-                    durationSeconds: clipDuration, verbatim: verbatim,
+                    durationSeconds: clipDuration, model: model, verbatim: verbatim,
                     disableNoSpeechSkip: true, forcedTemperature: temperature,
+                    // Temperature > 0 is a sampling decode by definition; running
+                    // it through the beam-search strategy (the engine default of
+                    // 5) mixed beam candidates with greedy-style sampling, which
+                    // is exactly the hybrid this setting must not produce.
+                    beamSize: temperature == nil ? 5 : nil,
                     cancellationToken: currentCancellationToken
                 ) else { continue }
 
@@ -513,28 +650,27 @@ final class TranscriptionService: ObservableObject, @unchecked Sendable {
     /// left in place — this can never make a segment worse than it
     /// already was.
     ///
-    /// - Parameter forceAll: at `TranscriptionAccuracyLevel.accurate`/
-    ///   `.mostAccurate`, every segment gets a second, scored opinion —
-    ///   not just ones `isSuspectSegment` already flagged as bad. Since
-    ///   these segments already look fine, a replacement only happens if
-    ///   the retry's own content-density score is strictly better than
-    ///   the existing text's — otherwise a second look at genuinely good
-    ///   content could gratuitously swap it for a different-but-not-better
-    ///   alternative. Segments already flagged by `isSuspectSegment` keep
-    ///   the existing any-real-text-wins behavior regardless of this flag,
-    ///   since their starting point has no real content to compare against.
+    /// Only segments that `isSuspectSegment` actually flags are retried.
+    /// (This used to have an opt-in `forceAll` mode for the two highest
+    /// accuracy levels that re-decoded *every* segment; that is gone — see
+    /// `TranscriptionAccuracyLevel`'s doc comment for why.)
     private func repairUnclearSegments(
         _ segments: [TranscriptionSegment], wavURL: URL, speakerLabel: String,
-        language: String, verbatim: Bool, forceAll: Bool = false
+        language: String, model: TranscriptionModel, verbatim: Bool
     ) async -> [TranscriptionSegment] {
         var result = segments
-        for (idx, seg) in segments.enumerated() {
-            let isSuspect = Self.isSuspectSegment(seg)
-            guard isSuspect || forceAll else { continue }
+        let suspects = segments.enumerated().filter { Self.isSuspectSegment($0.element) }
+        guard !suspects.isEmpty else { return result }
 
+        for (done, entry) in suspects.enumerated() {
+            let (idx, seg) = entry
+            DispatchQueue.main.async {
+                self.stage = .transcribing
+                self.progress = max(self.progress, 0.8 + 0.15 * Double(done) / Double(suspects.count))
+            }
             guard let candidate = await retryDecodeEscalating(
                 wavURL: wavURL, start: seg.start, end: seg.end,
-                speakerLabel: speakerLabel, language: language, verbatim: verbatim
+                speakerLabel: speakerLabel, language: language, model: model, verbatim: verbatim
             ) else { continue }
 
             let realText = candidate.result.segments
@@ -543,17 +679,15 @@ final class TranscriptionService: ObservableObject, @unchecked Sendable {
                 .joined(separator: " ")
             guard !realText.isEmpty else { continue }
 
-            if !isSuspect {
-                // Already-good segment re-checked proactively — only
-                // replace if the retry is a genuine improvement, not just
-                // "also non-empty".
-                let duration = seg.end - seg.start
-                let currentScore = Self.contentDensityScore(text: seg.text, durationSeconds: duration)
-                let candidateScore = Self.contentDensityScore(text: realText, durationSeconds: duration)
-                guard candidateScore > currentScore else { continue }
-            }
-
-            result[idx].text = realText
+            // Replace the whole segment (rather than only `text`) so stale word
+            // timings from the failed decode can't drive speaker attribution
+            // for text that no longer matches them.
+            let original = result[idx]
+            result[idx] = TranscriptionSegment(
+                id: original.id, start: original.start, end: original.end,
+                text: realText, speaker: original.speaker,
+                confidence: original.confidence, words: [],
+                lowConfidence: original.lowConfidence)
         }
         return result
     }
@@ -665,11 +799,11 @@ final class TranscriptionService: ObservableObject, @unchecked Sendable {
     /// stereo-specific `repairMutualTimelineGaps` below.
     private func recoverGap(
         _ gap: (start: Double, end: Double), wavURL: URL, speakerLabel: String,
-        language: String, verbatim: Bool
+        language: String, model: TranscriptionModel, verbatim: Bool
     ) async -> [TranscriptionSegment] {
         guard let candidate = await retryDecodeEscalating(
             wavURL: wavURL, start: gap.start, end: gap.end,
-            speakerLabel: speakerLabel, language: language, verbatim: verbatim
+            speakerLabel: speakerLabel, language: language, model: model, verbatim: verbatim
         ) else { return [] }
 
         var recovered: [TranscriptionSegment] = []
@@ -691,7 +825,7 @@ final class TranscriptionService: ObservableObject, @unchecked Sendable {
 
     private func repairTimelineGaps(
         _ segments: [TranscriptionSegment], wavURL: URL, speakerLabel: String,
-        language: String, verbatim: Bool, durationSeconds: Double,
+        language: String, model: TranscriptionModel, verbatim: Bool, durationSeconds: Double,
         gapThresholdSeconds: Double = 5.0
     ) async -> [TranscriptionSegment] {
         var gaps = Self.detectTimelineGaps(
@@ -711,7 +845,7 @@ final class TranscriptionService: ObservableObject, @unchecked Sendable {
         for gap in gaps {
             recovered += await recoverGap(
                 gap, wavURL: wavURL, speakerLabel: speakerLabel,
-                language: language, verbatim: verbatim)
+                language: language, model: model, verbatim: verbatim)
         }
         guard !recovered.isEmpty else { return segments }
 
@@ -740,7 +874,7 @@ final class TranscriptionService: ObservableObject, @unchecked Sendable {
         left: inout TranscriptionResult, right: inout TranscriptionResult,
         leftWavURL: URL, rightWavURL: URL,
         leftLabel: String, rightLabel: String,
-        language: String, verbatim: Bool,
+        language: String, model: TranscriptionModel, verbatim: Bool,
         gapThresholdSeconds: Double = 5.0
     ) async {
         let duration = max(left.durationSeconds, right.durationSeconds)
@@ -783,14 +917,14 @@ final class TranscriptionService: ObservableObject, @unchecked Sendable {
         for gap in mutualGaps {
             let fromLeft = await recoverGap(
                 gap, wavURL: leftWavURL, speakerLabel: leftLabel,
-                language: language, verbatim: verbatim)
+                language: language, model: model, verbatim: verbatim)
             if !fromLeft.isEmpty {
                 left.segments += fromLeft
                 continue
             }
             let fromRight = await recoverGap(
                 gap, wavURL: rightWavURL, speakerLabel: rightLabel,
-                language: language, verbatim: verbatim)
+                language: language, model: model, verbatim: verbatim)
             if !fromRight.isEmpty {
                 right.segments += fromRight
             }
@@ -836,15 +970,26 @@ final class TranscriptionService: ObservableObject, @unchecked Sendable {
         let duration = await audioDuration(url: wavURL)
         var result = try await WhisperCppEngine.shared.transcribe(
             wavPath: wavURL.path, language: language, speakerLabel: "SPEAKER_0",
-            durationSeconds: duration, verbatim: verbatim,
+            durationSeconds: duration, model: model, verbatim: verbatim,
             beamSize: accuracyLevel.beamSize, cancellationToken: currentCancellationToken)
+        DispatchQueue.main.async { self.progress = max(self.progress, 0.55) }
         result.segments = await repairTimelineGaps(
             result.segments, wavURL: wavURL, speakerLabel: "SPEAKER_0",
-            language: language, verbatim: verbatim, durationSeconds: duration)
+            language: language, model: model, verbatim: verbatim, durationSeconds: duration)
+        DispatchQueue.main.async {
+            self.stage = .transcribing
+            self.progress = max(self.progress, 0.7)
+        }
         result.segments = await repairUnclearSegments(
             result.segments, wavURL: wavURL, speakerLabel: "SPEAKER_0",
-            language: language, verbatim: verbatim, forceAll: accuracyLevel.proactiveConsensusRepair)
+            language: language, model: model, verbatim: verbatim)
         applyValidation(to: &result, wavURL: wavURL)
+
+        // Mono recordings have no channel labels — run acoustic diarization now
+        // rather than leaving every segment as SPEAKER_0 and hoping someone
+        // finds a button later. Non-fatal: a failed diarization leaves the
+        // transcript usable.
+        result = await applyAutomaticDiarization(to: result, audioFile: audioFile)
 
         DispatchQueue.main.async {
             self.progress = 1.0
@@ -852,6 +997,95 @@ final class TranscriptionService: ObservableObject, @unchecked Sendable {
         }
 
         return result
+    }
+
+    /// True when the acoustic layer produced nothing usable: a single
+    /// cluster, or a dominant cluster covering at least 95 % of speech time
+    /// while every other cluster is under five seconds. A genuine second
+    /// speaker in an interview always gets more airtime than that, so this
+    /// targets the "one voice / one cluster swallowing everything" case
+    /// without overriding a normal talkative-interviewer result.
+    private static func isDegenerateDiarization(
+        _ segments: [FluidDiarizationService.DiarizationSegment]
+    ) -> Bool {
+        guard !segments.isEmpty else { return true }
+        guard Set(segments.map { $0.speakerId }).count >= 2 else { return true }
+
+        var totals: [String: Double] = [:]
+        for segment in segments {
+            totals[segment.speakerId, default: 0] += max(0, segment.endSeconds - segment.startSeconds)
+        }
+        guard let dominant = totals.max(by: { $0.value < $1.value }) else { return true }
+        let total = totals.values.reduce(0, +)
+        guard total > 0 else { return true }
+        let others = totals.filter { $0.key != dominant.key }.values
+        return dominant.value / total >= 0.95 && others.allSatisfy { $0 < 5.0 }
+    }
+
+    /// Runs FluidAudio diarization on the original recording and applies the
+    /// resulting speaker labels (splitting segments at speaker changes where
+    /// word timings allow it). Failure only logs; transcription still succeeds.
+    private func applyAutomaticDiarization(
+        to result: TranscriptionResult,
+        audioFile: URL
+    ) async -> TranscriptionResult {
+        guard autoDiarizationEnabled, result.durationSeconds >= 10 else { return result }
+        let hasRealSpeech = result.segments.contains { segment in
+            let text = segment.text.trimmingCharacters(in: .whitespacesAndNewlines)
+            return !text.isEmpty && text != NativeTranscriptionEngine.unclearAudioPlaceholder
+        }
+        guard hasRealSpeech else { return result }
+
+        DispatchQueue.main.async {
+            self.stage = .diarizing
+            self.diarizationProgress = 0.1
+        }
+        ProcessingStateCache.shared.setStep(
+            .diarization, status: .inProgress, for: audioFile.path)
+        do {
+            let diarized = try await runDiarizationEngine(
+                for: audioFile, expectedSpeakers: configuredSpeakerCount)
+            let speakerSegments = diarized.segments
+            var updated = result
+            updated.segments = SpeakerAlignment.attachSpeakers(
+                to: updated.segments, using: speakerSegments)
+            let clusterCount = Set(speakerSegments.map { $0.speakerId }).count
+            let degenerate = Self.isDegenerateDiarization(speakerSegments)
+            if degenerate, (configuredSpeakerCount ?? 2) == 2,
+               SpeakerAlignment.canInferTurnsFromText(updated.segments) {
+                // One physical voice (or one cluster swallowing everything):
+                // split turns from transcript structure and label it as a
+                // suggestion. The UI surfaces the caveat and a swap button.
+                updated.segments = SpeakerAlignment.interviewRolesFromTurnStructure(
+                    updated.segments)
+                updated.numSpeakers = 2
+                updated.metadata.speakerSource = "text-fallback"
+            } else {
+                // Re-slice lines at dialogue turn boundaries the diarizer
+                // missed (question -> answer within/across chunks), then name
+                // roles from the corrected turns.
+                updated.segments = SpeakerAlignment.correctTurnBoundaries(updated.segments)
+                updated.segments = SpeakerAlignment.assignInterviewRolesIfObvious(
+                    to: updated.segments)
+                updated.metadata.speakerSource = diarized.source
+            }
+            updated.numSpeakers = max(1, Set(updated.segments.map { $0.speaker }).count)
+            updated.metadata.diarizationRun = true
+            ProcessingStateCache.shared.setStep(
+                .diarization, status: .completed, for: audioFile.path)
+            DispatchQueue.main.async { self.diarizationProgress = 1.0 }
+            Self.diarizationLogger.info(
+                "auto diarization file=\(audioFile.lastPathComponent, privacy: .public) segments=\(speakerSegments.count, privacy: .public) clusters=\(clusterCount, privacy: .public) degenerate=\(degenerate, privacy: .public) source=\(updated.metadata.speakerSource ?? "-", privacy: .public) speakers=\(updated.numSpeakers, privacy: .public)")
+            return updated
+        } catch {
+            Self.diarizationLogger.error(
+                "auto diarization failed file=\(audioFile.lastPathComponent, privacy: .public): \(error.localizedDescription, privacy: .public)")
+            ProcessingStateCache.shared.setStep(
+                .diarization, status: .failed, for: audioFile.path,
+                error: error.localizedDescription)
+            DispatchQueue.main.async { self.diarizationProgress = 0 }
+            return result
+        }
     }
 
 
@@ -878,7 +1112,7 @@ final class TranscriptionService: ObservableObject, @unchecked Sendable {
         let duration = await audioDuration(url: wavURL)
         let result = try await WhisperCppEngine.shared.transcribe(
             wavPath: wavURL.path, language: language, speakerLabel: speakerLabel,
-            durationSeconds: duration, verbatim: verbatim,
+            durationSeconds: duration, model: model, verbatim: verbatim,
             beamSize: accuracyLevel.beamSize, cancellationToken: currentCancellationToken)
         return (result, wavURL)
     }
@@ -908,10 +1142,10 @@ final class TranscriptionService: ObservableObject, @unchecked Sendable {
 
         result.segments = await repairTimelineGaps(
             result.segments, wavURL: wavURL, speakerLabel: speakerLabel,
-            language: language, verbatim: verbatim, durationSeconds: result.durationSeconds)
+            language: language, model: model, verbatim: verbatim, durationSeconds: result.durationSeconds)
         result.segments = await repairUnclearSegments(
             result.segments, wavURL: wavURL, speakerLabel: speakerLabel,
-            language: language, verbatim: verbatim, forceAll: accuracyLevel.proactiveConsensusRepair)
+            language: language, model: model, verbatim: verbatim)
         applyValidation(to: &result, wavURL: wavURL)
 
         result.metadata.diarizationRun = true  // channel split IS our diarization
@@ -992,12 +1226,18 @@ final class TranscriptionService: ObservableObject, @unchecked Sendable {
                 audioFile: leftURL, speakerLabel: "SPEAKER_0",
                 model: model, verbatim: verbatim, language: language, accuracyLevel: accuracyLevel)
             mono.metadata.diarizationRun = false
+            // The two channels are identical here, so diarization on the
+            // original mix is exactly as valid as on either channel — and it
+            // is the only way to recover per-speaker labels for a merged RØDE
+            // capture.
+            mono = await applyAutomaticDiarization(to: mono, audioFile: audioFile)
 
             let mergedChannelsIssue = TranscriptValidationIssue(
                 kind: .mergedChannelsDetected, start: nil, end: nil,
                 detail: "Begge lydkanaler inneholder identisk lyd — RØDE-appen er trolig satt til "
-                    + "\"slå sammen\" i stedet for \"del opp\" kanaler. Talerutskilling er ikke mulig "
-                    + "for dette opptaket; sjekk kanalinnstillingen før neste opptak.")
+                    + "\"slå sammen\" i stedet for \"del opp\" kanaler. Talerutskilling kjøres derfor "
+                    + "på lyden i stedet for på kanalene; sjekk kanalinnstillingen før neste opptak "
+                    + "for sikrest mulig talerutskilling.")
             let issues = [mergedChannelsIssue] + (mono.validation?.issues ?? [])
             mono.validation = TranscriptValidation.summarize(issues: issues)
 
@@ -1141,15 +1381,15 @@ final class TranscriptionService: ObservableObject, @unchecked Sendable {
             left: &left, right: &right,
             leftWavURL: leftWavURL, rightWavURL: rightWavURL,
             leftLabel: meta.resolvedLeft, rightLabel: meta.resolvedRight,
-            language: language, verbatim: verbatim)
+            language: language, model: model, verbatim: verbatim)
         DispatchQueue.main.async { self.progress = 0.8 }
         left.segments = await repairUnclearSegments(
             left.segments, wavURL: leftWavURL, speakerLabel: meta.resolvedLeft,
-            language: language, verbatim: verbatim, forceAll: accuracyLevel.proactiveConsensusRepair)
+            language: language, model: model, verbatim: verbatim)
         DispatchQueue.main.async { self.progress = 0.9 }
         right.segments = await repairUnclearSegments(
             right.segments, wavURL: rightWavURL, speakerLabel: meta.resolvedRight,
-            language: language, verbatim: verbatim, forceAll: accuracyLevel.proactiveConsensusRepair)
+            language: language, model: model, verbatim: verbatim)
         DispatchQueue.main.async { self.progress = 0.95 }
         applyValidation(to: &left, wavURL: leftWavURL)
         applyValidation(to: &right, wavURL: rightWavURL)
@@ -1211,6 +1451,7 @@ final class TranscriptionService: ObservableObject, @unchecked Sendable {
         // Build combined metadata from the left result (representative)
         var metadata = left.metadata
         metadata.diarizationRun = true
+        metadata.speakerSource = "channels"
 
         // Each channel was validated independently in `runNativeMono` (its
         // own audio energy, its own segments) — combine both issue lists
@@ -1291,12 +1532,10 @@ final class TranscriptionService: ObservableObject, @unchecked Sendable {
 
     // MARK: - Model availability (native — bundled, no install/download needed)
 
-    /// True if the bundled whisper.cpp GGML model is present in the app bundle.
-    /// With the native pipeline there is nothing to install or download —
-    /// the model ships inside the app — so this simply reflects bundle
-    /// presence rather than a pip/venv installation state.
+    /// True if the selected GGML model is available right now — bundled in the
+    /// app or already downloaded into `<dataRoot>/models/`.
     private func isModelCached(_ model: TranscriptionModel) -> Bool {
-        WhisperCppEngine.isBundled
+        WhisperCppEngine.isAvailable(model)
     }
 
     func modelIsCached(_ model: TranscriptionModel) -> Bool {
@@ -1306,6 +1545,12 @@ final class TranscriptionService: ObservableObject, @unchecked Sendable {
     private func setModelDownloadState(_ state: ModelDownloadState) {
         DispatchQueue.main.async {
             self.modelDownloadState = state
+        }
+    }
+
+    private func setModelDownloadProgress(_ value: Double) {
+        DispatchQueue.main.async {
+            self.modelDownloadProgress = max(0, min(1, value))
         }
     }
 
@@ -1342,20 +1587,36 @@ final class TranscriptionService: ObservableObject, @unchecked Sendable {
         ProcessingStateCache.shared.setStep(.diarization, status: .inProgress, for: audioFile.path)
 
         do {
-            // 1. Run FluidAudio diarization on the audio file. Yields
+            // 1. Run the configured diarization engine on the audio file. Yields
             //    [DiarizationSegment] with absolute timestamps; speaker
             //    identity is local to this recording.
-            let speakerSegments = try await FluidDiarizationService.shared.diarize(
-                audioURL: audioFile, expectedSpeakers: speakers)
+            let diarized = try await runDiarizationEngine(
+                for: audioFile, expectedSpeakers: speakers)
+            let speakerSegments = diarized.segments
 
             // 2. Align the speaker timeline with the existing transcript
-            //    segments by maximum temporal overlap, mutating speaker
-            //    labels in place.
+            //    segments by maximum temporal overlap (word-level when the
+            //    transcript carries word timings, which splits segments at
+            //    actual speaker changes).
             var result = existingResult
             result.segments = SpeakerAlignment.attachSpeakers(
                 to: result.segments,
                 using: speakerSegments)
-            result.numSpeakers = Set(result.segments.map { $0.speaker }).count
+            let clusterCount = Set(speakerSegments.map { $0.speakerId }).count
+            let degenerate = Self.isDegenerateDiarization(speakerSegments)
+            if degenerate, speakers != 1,
+               SpeakerAlignment.canInferTurnsFromText(result.segments) {
+                result.segments = SpeakerAlignment.interviewRolesFromTurnStructure(
+                    result.segments)
+                result.numSpeakers = 2
+                result.metadata.speakerSource = "text-fallback"
+            } else {
+                result.segments = SpeakerAlignment.correctTurnBoundaries(result.segments)
+                result.segments = SpeakerAlignment.assignInterviewRolesIfObvious(
+                    to: result.segments)
+                result.metadata.speakerSource = diarized.source
+            }
+            result.numSpeakers = max(1, Set(result.segments.map { $0.speaker }).count)
             result.metadata.diarizationRun = true
 
             TranscriptionCache.shared.store(result, for: audioFile.path)

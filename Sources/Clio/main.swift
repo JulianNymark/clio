@@ -114,6 +114,9 @@ class AppDelegate: NSObject, NSApplicationDelegate {
             "transcription.language":        "no",
             "transcription.validateMode":    "warn",
             "transcription.accuracyLevel":   TranscriptionAccuracyLevel.default.rawValue,
+            "transcription.autoDiarization": true,
+            "transcription.defaultSpeakers": 2,
+            "transcription.diarizationEngine": "vibevoice",
             "beta.enabled":                  false,
         ])
 

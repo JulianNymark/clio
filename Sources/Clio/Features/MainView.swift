@@ -138,7 +138,7 @@ struct MainView: View {
                     .progressViewStyle(.circular)
                     .scaleEffect(0.75)
                 VStack(alignment: .leading, spacing: 2) {
-                    Text("Laster ned NB-Whisper \(model.displayName)…")
+                    Text("Laster ned \(model.displayName)…")
                         .font(.system(size: 13, weight: .medium))
                     Text(message)
                         .font(.system(size: 11))
@@ -155,7 +155,7 @@ struct MainView: View {
             HStack(spacing: 10) {
                 Image(systemName: "checkmark.circle.fill")
                     .foregroundStyle(.green)
-                Text("NB-Whisper \(model.displayName) er lastet ned. Transkribering er nå mulig.")
+                Text("\(model.displayName) er lastet ned. Transkribering er nå mulig.")
                     .font(.system(size: 13, weight: .medium))
                 Spacer()
             }

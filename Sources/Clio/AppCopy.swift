@@ -55,7 +55,7 @@ enum AppCopy {
         static let notDownloaded = "Ikke lastet ned"
         static let openInTranscriptEditor = "Åpne i transkripsjonseditoren"
         static let transcribeAgain = "Transkriber på nytt"
-        static let transcribeWithNBWhisper = "Transkriber med NB-Whisper"
+        static let transcribeWithNBWhisper = "Transkriber med valgt modell"
         static let setupFailed = "Oppsett feilet"
         static let runAgain = "Kjør på nytt"
         static let identifySpeakers = "Identifiser talere"

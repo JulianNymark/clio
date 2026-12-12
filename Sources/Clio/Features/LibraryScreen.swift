@@ -523,6 +523,7 @@ struct RecordingPlayerNative: View {
 
     // Transcription
     @ObservedObject private var transcriptionService = TranscriptionService.shared
+    @ObservedObject private var vibeService = VibeVoiceDiarizationService.shared
     /// Shared in-flight tracker used by the Bibliotek pill. Observing
     /// here means the player reflects whichever surface kicked off the
     /// run — single source of truth, no double-press from two
@@ -535,6 +536,9 @@ struct RecordingPlayerNative: View {
     @AppStorage("transcription.defaultModel")    private var defaultModelRaw = TranscriptionModel.large.rawValue
     @AppStorage("transcription.verbatim")        private var verbatim = false
     @AppStorage("transcription.language")        private var language = "no"
+    @AppStorage("transcription.accuracyLevel")   private var accuracyLevelRaw = TranscriptionAccuracyLevel.default.rawValue
+    @AppStorage("transcription.defaultSpeakers") private var defaultSpeakers = 2
+    @AppStorage("transcription.diarizationEngine") private var diarizationEngine = "vibevoice"
 
     // Diarization (step 2)
     @State private var diarizationTask: Task<Void, Never>?
@@ -546,19 +550,6 @@ struct RecordingPlayerNative: View {
 
     private var isCurrentFile: Bool {
         audioPlayer.currentPlayingURL == recording.audioURL
-    }
-
-    /// True only for RØDE dual-channel recordings (ClioMeta sidecar or mobileImport flag).
-    private var isDualChannelRecording: Bool {
-        if let meta = ClioMeta.load(for: recording.audioURL), !meta.diarizationRequired {
-            return true
-        }
-        if let recId = StorageLayout.recordingId(from: recording.audioURL.deletingLastPathComponent()),
-           let recMeta = try? RecordingStore.shared.load(id: recId),
-           recMeta.mobileImport?.isDualChannel == true {
-            return true
-        }
-        return false
     }
 
     var body: some View {
@@ -660,9 +651,7 @@ struct RecordingPlayerNative: View {
 
                 Form {
                     transcriptionSection
-                    if isDualChannelRecording {
-                        diarizationSection
-                    }
+                    diarizationSection
 
                     avidentifiseringBekreftSection
                     transcriptDownloadSection
@@ -759,8 +748,11 @@ struct RecordingPlayerNative: View {
         case "base":   return "NB-Whisper Base"
         case "small":  return "NB-Whisper Small"
         case "medium": return "NB-Whisper Medium"
-        case "large":  return "NB-Whisper Large"
-        default:       return engine
+        case "large":                    return "NB-Whisper Large"
+        case "whisper-large-v3":         return "Whisper Large v3"
+        case "whisper-large-v3-turbo":   return "Whisper Large v3 Turbo"
+        case "whisper-large-v3-f16":     return "Whisper Large v3 (full presisjon)"
+        default:                         return engine
         }
     }
 
@@ -948,6 +940,20 @@ struct RecordingPlayerNative: View {
                     Image(systemName: "exclamationmark.triangle.fill").foregroundStyle(.red)
                 }
                 Button(AppCopy.Common.retry) {
+                    transcriptionError = nil
+                    transcriptionRunner.start(recordingId: recording.id, audioDuration: recording.duration)
+                }
+            } else if let failure = transcriptionRunner.lastFailure[recording.id] {
+                // Failed in the shared runner — previously reported only to the
+                // audit log, so the UI silently fell back to "Transkriber".
+                Label {
+                    Text("Feil: \(failure)")
+                        .foregroundStyle(.red)
+                        .fixedSize(horizontal: false, vertical: true)
+                } icon: {
+                    Image(systemName: "exclamationmark.triangle.fill").foregroundStyle(.red)
+                }
+                Button(AppCopy.Common.retry) {
                     transcriptionRunner.start(recordingId: recording.id, audioDuration: recording.duration)
                 }
             } else {
@@ -1010,10 +1016,60 @@ struct RecordingPlayerNative: View {
 
     // MARK: - Diarization section
 
+    /// True when the transcript's speaker labels came from the RØDE hardware
+    /// channels. Those beat any software diarization for a two-person
+    /// interview, so the section becomes informational instead of offering a
+    /// re-run that would overwrite them with weaker cluster labels.
+    private var usesChannelSeparation: Bool {
+        guard let result = transcriptionResult else { return false }
+        if result.metadata.speakerSource == "channels" { return true }
+        // Older channel-split transcripts predate `speakerSource`.
+        guard result.metadata.speakerSource == nil else { return false }
+        let speakers = Set(result.segments.map { $0.speaker })
+        return !speakers.isEmpty && speakers.isSubset(of: ["INTERVJUER", "INFORMANT"])
+    }
+
+    private var hasInterviewRoleLabels: Bool {
+        guard let result = transcriptionResult else { return false }
+        let speakers = Set(result.segments.map { $0.speaker })
+        return speakers.contains("INTERVJUER") && speakers.contains("INFORMANT")
+    }
+
+    /// Neutral cluster labels (`SPEAKER_0`/`SPEAKER_1`) that the researcher can
+    /// map to interview roles by hand when the automatic heuristic declined.
+    private var neutralSpeakerIDs: [String] {
+        guard let result = transcriptionResult else { return [] }
+        return Set(result.segments.map { $0.speaker })
+            .filter { $0.hasPrefix("SPEAKER_") }
+            .sorted()
+    }
+
+    private var speakerCountPicker: some View {
+        Picker("Antall talere", selection: $defaultSpeakers) {
+            Text("Automatisk").tag(0)
+            Text("2").tag(2)
+            Text("3").tag(3)
+            Text("4").tag(4)
+        }
+        .pickerStyle(.menu)
+        .frame(maxWidth: 240)
+    }
+
     @ViewBuilder
     private var diarizationSection: some View {
         Section("Talerutskilling") {
-            if isDiarizing {
+            if usesChannelSeparation {
+                Label {
+                    Text("Identifisert fra RØDE-kanalene")
+                        .foregroundStyle(.green)
+                } icon: {
+                    Image(systemName: "person.2.fill").foregroundStyle(.green)
+                }
+                Text("Hver mikrofon har sin egen lydkanal, så Intervjuer/Informant er eksakt. Ingen modell kjøres.")
+                    .font(.caption)
+                    .foregroundStyle(.secondary)
+                    .fixedSize(horizontal: false, vertical: true)
+            } else if isDiarizing {
                 HStack(spacing: 10) {
                     ProgressView().progressViewStyle(.circular).scaleEffect(0.75)
                     Text(transcriptionService.stage == .diarizing
@@ -1029,17 +1085,55 @@ struct RecordingPlayerNative: View {
                     TranscriptionService.shared.cancel()
                     isDiarizing = false
                 }
+            } else if transcriptionService.stage == .diarizing {
+                HStack(spacing: 10) {
+                    ProgressView().progressViewStyle(.circular).scaleEffect(0.75)
+                    Text(diarizationEngine == "vibevoice" && !vibeService.isModelLoaded
+                         ? "Laster VibeVoice-modellen (5,3 GB første gang)…"
+                         : "Identifiserer talere...")
+                }
             } else if let result = transcriptionResult, result.metadata.diarizationRun == true {
-                // Completed
                 Label {
-                    Text("Talere identifisert")
+                    Text("Talere identifisert — \(result.numSpeakers) taler\(result.numSpeakers == 1 ? "" : "e")")
                 } icon: {
                     Image(systemName: "checkmark.circle.fill").foregroundStyle(.green)
                 }
-                Button {
-                    startDiarization()
-                } label: {
-                    Label(AppCopy.Labels.runAgain, systemImage: "arrow.counterclockwise")
+                if result.metadata.speakerSource == "text-fallback" {
+                    Text("Bare én stemme ble funnet i lyden. Rollene er foreslått fra spørsmål/svar og pauser, ikke fra akustikk — kontroller mot opptaket og bruk «Bytt» hvis de er motsatt.")
+                        .font(.caption)
+                        .foregroundStyle(.orange)
+                        .fixedSize(horizontal: false, vertical: true)
+                }
+                if !isTranscribing {
+                    if result.metadata.speakerSource == "vibevoice" {
+                        Text("VibeVoice fant talerne fra lyd og dialog.")
+                            .font(.caption)
+                            .foregroundStyle(.secondary)
+                    } else {
+                        speakerCountPicker
+                    }
+                    if hasInterviewRoleLabels {
+                        Button {
+                            swapInterviewRoles()
+                        } label: {
+                            Label("Bytt intervjuer/informant", systemImage: "arrow.left.arrow.right")
+                        }
+                    } else if neutralSpeakerIDs.count == 2 {
+                        Menu {
+                            ForEach(neutralSpeakerIDs, id: \.self) { speaker in
+                                Button("\(TranscriptionSegment.shortSpeakerLabel(speaker)) er intervjuer") {
+                                    assignInterviewRoles(interviewer: speaker)
+                                }
+                            }
+                        } label: {
+                            Label("Navngi talere", systemImage: "person.text.rectangle")
+                        }
+                    }
+                    Button {
+                        startDiarization()
+                    } label: {
+                        Label(AppCopy.Labels.runAgain, systemImage: "arrow.counterclockwise")
+                    }
                 }
             } else if let error = diarizationError {
                 Label {
@@ -1048,22 +1142,26 @@ struct RecordingPlayerNative: View {
                     Image(systemName: "exclamationmark.triangle.fill").foregroundStyle(.red)
                 }
                 Button(AppCopy.Common.retry, action: startDiarization)
-            } else {
-                // Not started
-                if transcriptionResult != nil {
-                    Button {
-                        startDiarization()
-                    } label: {
-                        Label(AppCopy.Labels.identifySpeakers, systemImage: "person.2.fill")
-                    }
-                    .disabled(isTranscribing)
-                    Text("FluidAudio (lokalt, Apple Neural Engine) · 2 talere")
-                        .font(.caption).foregroundStyle(.secondary)
-                } else {
-                    Text("Transkriber lydfilen først")
-                        .foregroundStyle(.tertiary)
-                        .font(.caption)
+            } else if transcriptionResult != nil {
+                Button {
+                    startDiarization()
+                } label: {
+                    Label(AppCopy.Labels.identifySpeakers, systemImage: "person.2.fill")
                 }
+                .disabled(isTranscribing)
+                Text(diarizationEngine == "vibevoice"
+                     ? "VibeVoice (modellbasert, lokal MLX). Automatisk utskilling kjører etter transkribering, men du kan kjøre den på nytt her."
+                     : "FluidAudio (lokalt, Apple Neural Engine). Automatisk utskilling kjører etter transkribering, men du kan kjøre den på nytt her.")
+                    .font(.caption)
+                    .foregroundStyle(.secondary)
+                    .fixedSize(horizontal: false, vertical: true)
+                if diarizationEngine != "vibevoice" {
+                    speakerCountPicker
+                }
+            } else {
+                Text("Transkriber lydfilen først")
+                    .foregroundStyle(.tertiary)
+                    .font(.caption)
             }
         }
     }
@@ -1083,12 +1181,16 @@ struct RecordingPlayerNative: View {
 
         transcriptionTask = Task { @MainActor in
             do {
+                try await TranscriptionService.shared.ensureModelAvailable(model, announce: true)
+                guard !Task.isCancelled else { return }
+
                 let result = try await TranscriptionService.shared.transcribe(
                     audioFile: audioURL,
                     speakers: 1,
                     model: model,
                     verbatim: verbatim,
-                    language: language
+                    language: language,
+                    accuracyLevel: TranscriptionAccuracyLevel(rawValue: accuracyLevelRaw) ?? .default
                 )
                 guard !Task.isCancelled else { return }
                 transcriptionResult = result
@@ -1168,8 +1270,43 @@ struct RecordingPlayerNative: View {
         ])
     }
 
-    private func startDiarization() {
-        guard let result = transcriptionResult else { return }
+    /// Flips the heuristic interview-role labels. The heuristic is a
+    /// convenience, not a claim: the researcher can always correct it here.
+    private func swapInterviewRoles() {
+        guard var result = transcriptionResult else { return }
+        result.segments = result.segments.map { segment in
+            var copy = segment
+            switch segment.speaker {
+            case "INTERVJUER": copy.speaker = "INFORMANT"
+            case "INFORMANT": copy.speaker = "INTERVJUER"
+            default: break
+            }
+            return copy
+        }
+        transcriptionResult = result
+        TranscriptionCache.shared.store(result, for: recording.path)
+        TranscriptionService.shared.saveTranscriptJSONPublic(result, recordingId: recording.id)
+    }
+
+    /// Manual role naming when the automatic heuristic is not confident.
+    private func assignInterviewRoles(interviewer: String) {
+        guard var result = transcriptionResult else { return }
+        let other = Set(result.segments.map { $0.speaker }).first { $0 != interviewer }
+        result.segments = result.segments.map { segment in
+            var copy = segment
+            if segment.speaker == interviewer {
+                copy.speaker = "INTERVJUER"
+            } else if segment.speaker == other {
+                copy.speaker = "INFORMANT"
+            }
+            return copy
+        }
+        transcriptionResult = result
+        TranscriptionCache.shared.store(result, for: recording.path)
+        TranscriptionService.shared.saveTranscriptJSONPublic(result, recordingId: recording.id)
+    }
+
+    private func startDiarization() {        guard let result = transcriptionResult else { return }
         isDiarizing = true
         diarizationError = nil
         diarizationTask = Task {
@@ -1177,7 +1314,7 @@ struct RecordingPlayerNative: View {
                 let updated = try await TranscriptionService.shared.diarize(
                     audioFile: recording.audioURL,
                     existingResult: result,
-                    speakers: 2
+                    speakers: defaultSpeakers
                 )
                 await MainActor.run {
                     transcriptionResult = updated

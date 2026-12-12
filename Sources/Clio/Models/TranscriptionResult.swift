@@ -68,6 +68,10 @@ struct TranscriptionResultMetadata: Codable {
     /// Set to `true` after the diarization pass runs. Persisted in JSON
     /// so we can detect "transcribed but not yet diarised" recordings.
     var diarizationRun: Bool?
+    /// Where the speaker labels came from: `"channels"` for the RØDE
+    /// hardware split, `"diarization"` for the FluidAudio pass. Optional so
+    /// transcripts written before this field still decode.
+    var speakerSource: String? = nil
 }
 
 // MARK: - Quality validation

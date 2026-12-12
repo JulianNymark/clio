@@ -71,6 +71,13 @@ enum StorageLayout {
         dataRoot.appendingPathComponent("mobile-inbox", isDirectory: true)
     }
 
+    /// `<dataRoot>/models/` — GGML transcription models downloaded on demand
+    /// (multilingual Whisper large-v3 / large-v3-turbo). Large binary files;
+    /// same sync-exclusion policy as the rest of `dataRoot` (ADR-1014).
+    static var modelsRoot: URL {
+        dataRoot.appendingPathComponent("models", isDirectory: true)
+    }
+
     // MARK: - Per-recording paths
 
     /// `<recordingsRoot>/<uuid>/`
@@ -163,7 +170,7 @@ enum StorageLayout {
     /// Throws if creation fails for any reason other than "already exists".
     static func ensureDirectoriesExist() throws {
         let fm = FileManager.default
-        for url in [dataRoot, recordingsRoot, auditRoot, stateRoot] {
+        for url in [dataRoot, recordingsRoot, auditRoot, stateRoot, modelsRoot] {
             try fm.createDirectory(at: url, withIntermediateDirectories: true)
         }
     }

@@ -10,6 +10,10 @@ final class TranscriptionRunner: ObservableObject {
     @Published private(set) var progress: [UUID: Double] = [:]
     @Published private(set) var startTimes: [UUID: Date] = [:]
     @Published private(set) var audioDurations: [UUID: Double] = [:]
+    /// User-facing failure message per recording. The runner runs headless and
+    /// used to report failures only to the audit log, so the library player
+    /// silently flipped back to "Transkriber" with no explanation.
+    @Published private(set) var lastFailure: [UUID: String] = [:]
 
     private var tasks: [UUID: Task<Void, Never>] = [:]
     private var progressSubscription: AnyCancellable?
@@ -18,10 +22,12 @@ final class TranscriptionRunner: ObservableObject {
 
     func start(recordingId: UUID, audioDuration: Double? = nil) {
         guard tasks[recordingId] == nil else { return }
+        lastFailure[recordingId] = nil
         guard TranscriptionService.shared.runtimeIsInstalled() else {
             _ = try? RecordingStore.shared.updateMeta(id: recordingId) { meta in
                 meta.transcript.status = .failed
             }
+            lastFailure[recordingId] = "Transkripsjonsmotoren mangler i denne byggversjonen."
             AuditLogger.shared.log(.transcriptFailed, payload: [
                 "recordingId": .string(recordingId.uuidString),
                 "error": .string("no-transcribe mangler eller er ikke installert"),
@@ -119,6 +125,7 @@ final class TranscriptionRunner: ObservableObject {
                 }
                 let msg = (error as? LocalizedError)?.errorDescription
                     ?? error.localizedDescription
+                self?.lastFailure[recordingId] = msg
                 AuditLogger.shared.log(.transcriptFailed, payload: [
                     "recordingId": .string(recordingId.uuidString),
                     "error": .string(msg),
@@ -130,6 +137,7 @@ final class TranscriptionRunner: ObservableObject {
 
     func cancel(recordingId: UUID) {
         tasks[recordingId]?.cancel()
+        lastFailure[recordingId] = nil
         // Swift Task cancellation doesn't propagate into the polling loop
         // inside TranscriptionService.transcribe(), so kill the subprocess
         // directly. The polling loop notices, transcribe() throws, and the

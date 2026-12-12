@@ -82,12 +82,21 @@ enum StereoSplitter {
         }
 
         // Writers are optional so we can deterministically finalize (write the
-        // `moov` atom) by releasing them before returning.
+        // `moov` atom) by releasing them before returning. The processing
+        // format is pinned explicitly to match `monoPCMFormat` below: without
+        // it, `AVAudioFile` derives its own format from the AAC settings and a
+        // mismatch against the buffer passed to `write(from:)` is an
+        // uncatchable Objective-C exception — the exact hazard documented and
+        // avoided in `AudioWAVConverter.convertToWAV`.
         var leftFile: AVAudioFile?
         var rightFile: AVAudioFile?
         do {
-            leftFile  = try AVAudioFile(forWriting: leftURL,  settings: monoSettings)
-            rightFile = try AVAudioFile(forWriting: rightURL, settings: monoSettings)
+            leftFile  = try AVAudioFile(
+                forWriting: leftURL, settings: monoSettings,
+                commonFormat: .pcmFormatFloat32, interleaved: false)
+            rightFile = try AVAudioFile(
+                forWriting: rightURL, settings: monoSettings,
+                commonFormat: .pcmFormatFloat32, interleaved: false)
         } catch {
             throw StereoSplitterError.setupFailed(error.localizedDescription)
         }

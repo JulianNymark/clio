@@ -45,6 +45,7 @@ struct RecordingDetailView: View {
     @AppStorage("transcription.defaultModel")    private var defaultModelRaw = TranscriptionModel.large.rawValue
     @AppStorage("transcription.verbatim")        private var verbatim = false
     @AppStorage("transcription.language")        private var language = "no"
+    @AppStorage("transcription.accuracyLevel")   private var accuracyLevelRaw = TranscriptionAccuracyLevel.default.rawValue
 
     // Scrubber state
     @State private var scrubberProgress: Double = 0
@@ -276,7 +277,7 @@ struct RecordingDetailView: View {
                     .animation(.easeInOut(duration: 0.4), value: transcriptionService.progress)
             }
 
-            Text("NB-Whisper-modellen lastes ved første kjøring – dette kan ta et minutt.")
+            Text("Modellen lastes ved første kjøring – dette kan ta et minutt.")
                 .font(.clioLabel)
                 .foregroundStyle(.secondary)
                 .fixedSize(horizontal: false, vertical: true)
@@ -456,8 +457,11 @@ struct RecordingDetailView: View {
         case "base":   return "NB-Whisper Base"
         case "small":  return "NB-Whisper Small"
         case "medium": return "NB-Whisper Medium"
-        case "large":  return "NB-Whisper Large"
-        default:       return engine
+        case "large":                    return "NB-Whisper Large"
+        case "whisper-large-v3":         return "Whisper Large v3"
+        case "whisper-large-v3-turbo":   return "Whisper Large v3 Turbo"
+        case "whisper-large-v3-f16":     return "Whisper Large v3 (full presisjon)"
+        default:                         return engine
         }
     }
 
@@ -583,7 +587,11 @@ struct RecordingDetailView: View {
             }
         }
         let txtURL = StorageLayout.transcriptURL(id: recording.id)
-        if FileManager.default.fileExists(atPath: txtURL.path) {
+        // An empty transcript file must not be restored as a successful run —
+        // that is exactly what made an empty decode look like "nothing happened"
+        // and then a finished transcript with zero content.
+        if let text = try? String(contentsOf: txtURL, encoding: .utf8),
+           !text.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
             transcriptionState = .completed(TranscriptionResult(
                 version: "1.0", model: "ukjent", language: "no",
                 durationSeconds: 0, numSpeakers: 1,
@@ -624,7 +632,8 @@ struct RecordingDetailView: View {
                     speakers: 1,
                     model: model,
                     verbatim: verbatim,
-                    language: language
+                    language: language,
+                    accuracyLevel: TranscriptionAccuracyLevel(rawValue: accuracyLevelRaw) ?? .default
                 )
                 guard !Task.isCancelled else { return }
 
@@ -708,7 +717,7 @@ struct RecordingDetailView: View {
             HStack(spacing: 8) {
                 ProgressView()
                     .controlSize(.small)
-                Text("NB-Whisper \(model.displayName) lastes ned")
+                Text("\(model.displayName) lastes ned")
                     .font(.clioCaption)
                 Text(message)
                     .font(.clioCaption)
@@ -719,7 +728,7 @@ struct RecordingDetailView: View {
             HStack(spacing: 8) {
                 Image(systemName: "checkmark.circle.fill")
                     .foregroundStyle(AppColors.success)
-                Text("NB-Whisper \(model.displayName) er lastet ned. Transkribering er nå mulig.")
+                Text("\(model.displayName) er lastet ned. Transkribering er nå mulig.")
                     .font(.clioCaption)
                 Spacer()
             }
@@ -736,7 +745,7 @@ struct RecordingDetailView: View {
                 HStack(spacing: 8) {
                     Image(systemName: "checkmark.circle.fill")
                         .foregroundStyle(AppColors.success)
-                    Text("NB-Whisper \(model.displayName) er tilgjengelig lokalt.")
+                    Text("\(model.displayName) er tilgjengelig lokalt.")
                         .font(.clioCaption)
                     Spacer()
                 }
@@ -744,7 +753,7 @@ struct RecordingDetailView: View {
                 HStack(spacing: 8) {
                     Image(systemName: "arrow.down.circle")
                         .foregroundStyle(AppColors.accent)
-                    Text("NB-Whisper \(model.displayName) er ikke lastet ned ennå. Den lastes ved behov.")
+                    Text("\(model.displayName) er ikke lastet ned ennå. Last den ned i Innstillinger → Transkripsjon.")
                         .font(.clioCaption)
                         .foregroundStyle(.secondary)
                     Spacer()

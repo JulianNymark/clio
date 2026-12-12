@@ -4,6 +4,33 @@ Utility scripts for development and CI/CD operations.
 
 ## Available Scripts
 
+### `build-app.sh`
+
+Builds `Clio.app` from the command line (no Xcode UI) into
+`.build/derived/Build/Products/<config>/`. Ad-hoc signs the app, falling back
+to unsigned if no signing identity exists. Prints the app path on success;
+build errors are extracted from the log.
+
+```bash
+./scripts/build-app.sh
+CONFIG=Release ./scripts/build-app.sh
+```
+
+Requires the whisper framework, bundled models and anonymizer model to exist —
+see the README section “Bygg og kjør lokalt”. Full logs land in
+`.build/logs/build-app-*.log`.
+
+### `install-local.sh`
+
+Builds and installs Clio as a local app in `/Applications` (or
+`~/Applications`), preserving the sandbox container across reinstalls. Local,
+ad-hoc-signed install only — for distribution use `archive.sh`.
+
+```bash
+./scripts/install-local.sh
+CONFIG=Debug ./scripts/install-local.sh
+```
+
 ### `build-whisper-framework.sh`
 
 Builds and installs the gitignored macOS arm64 Whisper framework required
